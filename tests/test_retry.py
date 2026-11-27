@@ -425,9 +425,12 @@ class _NonCooperativeUpstream:
 def test_m10_noncooperative_cancel_returns_promptly():
     # Total budget 1000 ms; the upstream needs 5 s and, when cancelled,
     # swallows the cancellation and sleeps 3 s more. execute() must
-    # still return 504 at about 1.5 s (1 s budget + 0.5 s cancel grace),
-    # flag cleanup_pending, and park the stuck task for background
-    # cleanup instead of awaiting it.
+    # return 504 at the deadline (M13: no grace-period wait on the
+    # response path -- the old 0.5 s grace would return at ~1.5 s).
+    # The bound 1.3 s is the 1000 ms budget plus a 300 ms scheduling
+    # tolerance: tight enough that the old grace code (~1.5 s) and the
+    # old unbounded await (~4 s) both fail it, loose enough for real
+    # event-loop scheduling jitter. It proves the hard deadline holds.
     async def _run():
         clock = FakeClock()
         record = []
@@ -438,7 +441,7 @@ def test_m10_noncooperative_cancel_returns_promptly():
         start = time.monotonic()
         result = await policy.execute(upstream.call, "req-fict-001")
         elapsed = time.monotonic() - start
-        assert elapsed < 2.5, "gateway waited on the uncooperative task"
+        assert elapsed < 1.3, "gateway missed the 1000 ms hard deadline (elapsed %.3fs)" % elapsed
         assert result["ok"] is False
         assert result["status"] == 504
         assert result["body"] == "UPSTREAM_TIMEOUT"
@@ -446,8 +449,45 @@ def test_m10_noncooperative_cancel_returns_promptly():
         assert upstream.call_count == 1
         assert len(policy._pending_cleanup) == 1
         # The parked task finishes in its own time (3 s after the
-        # cancel); the done-callback then drops it from the set.
+        # cancel); the done-callback then consumes its result and
+        # drops it from the set.
         await asyncio.sleep(3.5)
+        assert len(policy._pending_cleanup) == 0
+        return result
+
+    asyncio.run(_run())
+
+
+# ---- Rework for the 25th-batch third-round verdict (M13) ----
+
+def test_m13_cancel_cleanup_is_async_no_grace_wait():
+    # Second, independent proof of the M13 fix, with a shorter
+    # after-cancel sleep so the parked task clears faster: the
+    # upstream needs 5 s and, when cancelled, swallows the
+    # cancellation and sleeps 1 s more. A grace-period implementation
+    # would return at ~1.5 s (1 s budget + 0.5 s grace); the fixed
+    # policy returns at the 1000 ms deadline. Same 300 ms scheduling
+    # tolerance as the tightened M10 test above.
+    async def _run():
+        clock = FakeClock()
+        record = []
+        policy = RetryPolicy(total_timeout_ms=1000, clock=clock.now_ms,
+                             sleep=make_recording_sleep(clock, record),
+                             rng=random.Random(42))
+        upstream = _NonCooperativeUpstream(sleep_s=5.0, after_cancel_s=1.0)
+        start = time.monotonic()
+        result = await policy.execute(upstream.call, "req-fict-001")
+        elapsed = time.monotonic() - start
+        assert elapsed < 1.3, "grace wait leaked onto the response path (elapsed %.3fs)" % elapsed
+        assert result["ok"] is False
+        assert result["status"] == 504
+        assert result["body"] == "UPSTREAM_TIMEOUT"
+        assert result["cleanup_pending"] is True
+        assert upstream.call_count == 1
+        assert len(policy._pending_cleanup) == 1
+        # The parked task finishes 1 s after the cancel; the
+        # done-callback consumes its result and drops the reference.
+        await asyncio.sleep(1.5)
         assert len(policy._pending_cleanup) == 0
         return result
 

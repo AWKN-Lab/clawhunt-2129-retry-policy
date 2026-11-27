@@ -21,8 +21,8 @@ ClawHunt #2129 样品仓（任务编码 【S5-GW-017】): 会员空间平台 · 
 - src/mock_upstream.py：脚本化上游 mock（按脚本返回状态/错误，记录每次调用）
 - retry_config.yaml：默认参数（max_retries 2、基础 500 毫秒、上限 4 秒）
 - data/error_classification.md：错误分类表
-- scripts/mutation_check.py：变异自证（10 个变异均须被对应检查抓住）
-- tests/test_retry.py：测试套件（含 4 条平台验收标准与 M1–M3、M10 返工测试）
+- scripts/mutation_check.py：变异自证（11 个变异均须被对应检查抓住）
+- tests/test_retry.py：测试套件（含 4 条平台验收标准与 M1–M3、M10、M13 返工测试）
 
 ## 运行与测试
 
@@ -37,15 +37,16 @@ bash setup.sh
 ```bash
 python3 -m pytest -q tests/                 # 测试套件
 python3 -m src.error_table                  # 打印错误分类表
-python3 scripts/mutation_check.py           # 变异自证（10 个变异均须被抓住）
+python3 scripts/mutation_check.py           # 变异自证（11 个变异均须被抓住）
 ```
 
-## 返工说明（第 25 批 GPT 裁决 M1–M3，第二轮 M10）
+## 返工说明（第 25 批 GPT 裁决 M1–M3，第二轮 M10，第三轮 M13）
 
 - M1 硬时限：每次上游调用受剩余时限约束（asyncio.wait），调用耗尽总时限后返回的 200 不判成功，直接返回 504 UPSTREAM_TIMEOUT；见 test_m1_late_200_after_deadline_is_not_success、test_m1_slow_upstream_real_time_is_cut_off_at_deadline、test_m1_slow_second_attempt_is_cut_off。
 - M2 退避前预算检查：退避前判断等待时长是否超出剩余预算，超出时不等待、直接返回 504 UPSTREAM_TIMEOUT；见 test_m2_wait_exceeding_remaining_budget_is_skipped（反向测试）与 test_m2_wait_within_budget_still_waits_and_retries（对照）。
 - M3 备用厂商信号：fallback=True 只是“应转备用厂商”的信号，备用厂商调用本身不在本单样品内、未实现；普通退避单次上限 4 秒，429 的 Retry-After 例外最长 10 秒；见 test_m3_retry_after_exception_up_to_10s_above_4s_cap、test_m3_fallback_is_signal_only_no_fallback_call_made。
-- M10 取消不合作反例：task.cancel() 后只等 0.5 秒宽限期，不再无界 await；上游吞掉取消异常、继续睡时，网关按时返回 504 UPSTREAM_TIMEOUT，结果置 cleanup_pending=True，被取消的任务留在 _pending_cleanup 中由完成回调受控清理；见 test_m10_noncooperative_cancel_returns_promptly。
+- M10 取消不合作反例：task.cancel() 后不再无界 await；上游吞掉取消异常、继续睡时，网关按时返回 504 UPSTREAM_TIMEOUT，结果置 cleanup_pending=True，被取消的任务留在 _pending_cleanup 中由完成回调受控清理；见 test_m10_noncooperative_cancel_returns_promptly（第三轮已收紧：1000 毫秒总预算下耗时断言为 elapsed < 1.3 秒）。
+- M13 取消清理移出关键路径：总时限耗尽后 task.cancel() 立即返回 504，不再等 0.5 秒宽限期（宽限期会让 1000 毫秒预算在约 1.5 秒才返回）；取消清理异步处理，被取消的任务留在 _pending_cleanup 中，完成回调 _drop_pending_cleanup 消费其结果/异常并移除任务引用；见 test_m13_cancel_cleanup_is_async_no_grace_wait（1000 毫秒总预算，elapsed < 1.3 秒，300 毫秒调度容差）。
 
 ## 验收标准对照
 

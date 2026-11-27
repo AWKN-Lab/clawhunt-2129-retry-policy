@@ -8,4 +8,5 @@ M7 request-id-regenerated: CAUGHT
 M8 no-hard-deadline: CAUGHT
 M9 wait-exceeding-budget: CAUGHT
 M10 cancel-awaited-unbounded: CAUGHT
-MUTATION CHECK: PASS (10/10 caught)
+M11 cancel-grace-period-wait: CAUGHT
+MUTATION CHECK: PASS (11/11 caught)

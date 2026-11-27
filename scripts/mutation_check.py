@@ -19,8 +19,12 @@ M9: pre-wait budget check removed (wait even when it exceeds the
 M10: cancel awaited unbounded (task.cancel() then `await task`) ->
     M10 test (non-cooperative upstream must return 504 promptly)
     must fail: the buggy policy waits out the upstream's extra sleep.
+M11: cancel grace-period wait (task.cancel() then wait 0.5 s) ->
+    M13 test (non-cooperative upstream must return 504 at the 1000 ms
+    deadline, elapsed < 1.3 s) must fail: the buggy policy returns at
+    ~1.5 s, past the tightened bound.
 Run: python3 scripts/mutation_check.py [python]
-Exit 0 only if all 10 mutations are caught.
+Exit 0 only if all 11 mutations are caught.
 """
 from __future__ import annotations
 
@@ -232,7 +236,7 @@ def m10_cancel_awaited_unbounded():
 
     Against a non-cooperative upstream (swallows CancelledError, sleeps
     3 s more), the buggy policy only returns after ~4 s, so the M10
-    prompt-return assertion (elapsed < 2.5 s) must fail.
+    prompt-return assertion (elapsed < 1.3 s) must fail.
     """
     import time
 
@@ -276,8 +280,67 @@ def m10_cancel_awaited_unbounded():
     start = time.monotonic()
     result = asyncio.run(policy.execute(upstream.call, "req-fict-001"))
     elapsed = time.monotonic() - start
-    # Correct policy returns 504 in < 2.5 s; buggy one takes ~4 s.
-    return not (result["status"] == 504 and elapsed < 2.5)
+    # Correct policy returns 504 in < 1.3 s; buggy one takes ~4 s.
+    return not (result["status"] == 504 and elapsed < 1.3)
+
+
+def m11_cancel_grace_period_wait():
+    """Round-2 behaviour: task.cancel() then wait a 0.5 s grace period.
+
+    Against a non-cooperative upstream (swallows CancelledError, sleeps
+    1 s more), the buggy policy returns at ~1.5 s (1 s budget + 0.5 s
+    grace), so the M13 tightened assertion (elapsed < 1.3 s) must fail.
+    """
+    import time
+
+    class Buggy(RetryPolicy):
+        async def _call_with_budget(self, call, attempt_no, request_id,
+                                    deadline):
+            remaining_ms = deadline - self._now_ms()
+            if remaining_ms <= 0:
+                return None, True, False
+            task = asyncio.ensure_future(call(attempt_no, request_id))
+            done, _pending = await asyncio.wait(
+                {task}, timeout=remaining_ms / 1000.0)
+            if task not in done:
+                task.cancel()
+                done_after_cancel, _ = await asyncio.wait(
+                    {task}, timeout=0.5)
+                if task in done_after_cancel:
+                    try:
+                        task.result()
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    return None, True, False
+                self._pending_cleanup.add(task)
+                task.add_done_callback(self._pending_cleanup.discard)
+                return None, True, True
+            return task.result(), False, False
+
+    class NonCooperative:
+        def __init__(self):
+            self.call_count = 0
+
+        async def call(self, attempt_no, request_id):
+            self.call_count += 1
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                await asyncio.sleep(1.0)
+                return {"status": 200}
+            return {"status": 200}
+
+    clock = FakeClock()
+    record = []
+    policy = Buggy(total_timeout_ms=1000, clock=clock.now_ms,
+                   sleep=make_recording_sleep(clock, record),
+                   rng=random.Random(42))
+    upstream = NonCooperative()
+    start = time.monotonic()
+    result = asyncio.run(policy.execute(upstream.call, "req-fict-001"))
+    elapsed = time.monotonic() - start
+    # Correct policy returns 504 in < 1.3 s; grace-wait one takes ~1.5 s.
+    return not (result["status"] == 504 and elapsed < 1.3)
 
 
 def main():
@@ -292,6 +355,7 @@ def main():
         check("M8 no-hard-deadline", m8_no_hard_deadline()),
         check("M9 wait-exceeding-budget", m9_wait_exceeding_budget_still_waits()),
         check("M10 cancel-awaited-unbounded", m10_cancel_awaited_unbounded()),
+        check("M11 cancel-grace-period-wait", m11_cancel_grace_period_wait()),
     ]
     caught = sum(results)
     print("MUTATION CHECK: %s (%d/%d caught)"
