@@ -5,5 +5,9 @@ max_delay_ms: 4000
 # Total budget comes from the route's timeout_ms at call time.
 # Remaining time under 1000 ms: stop retrying, return 504 UPSTREAM_TIMEOUT.
 min_remaining_ms: 1000
-# 429 Retry-After above this many seconds: switch to the fallback vendor.
+# 429 Retry-After above this many seconds: return fallback=True only as a
+# signal that the caller should switch to the fallback vendor. The
+# fallback vendor call itself is NOT implemented in this sample.
+# Ordinary backoff caps at max_delay_ms (4 s) per wait; Retry-After is
+# the exception and may extend one wait up to retry_after_max_seconds.
 retry_after_max_seconds: 10

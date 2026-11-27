@@ -256,3 +256,141 @@ def test_defaults_match_task_spec():
     assert policy.max_retries == 2
     assert policy.base_delay_ms == 500
     assert policy.max_delay_ms == 4000
+
+
+# ---- Rework for the 25th-batch verdict (M1-M3) ----
+
+def test_m1_late_200_after_deadline_is_not_success():
+    # Fake clock: the single upstream call consumes 3000 ms of fake
+    # time against a 2500 ms budget, then returns 200. The 200 arrives
+    # after the deadline, so it must not count as success.
+    policy, upstream, clock, record = make_policy(
+        [{"status": 200}], total_timeout_ms=2500, latency_ms=3000)
+    result = run(policy, upstream)
+    assert result["ok"] is False
+    assert result["status"] == 504
+    assert result["body"] == "UPSTREAM_TIMEOUT"
+    assert result["attempts"] == 1
+    assert upstream.call_count == 1
+    assert result["log"][0].get("status") != 200
+    assert result["log"][0]["error"] == "upstream_timeout"
+
+
+class _SlowUpstream:
+    """Upstream that really sleeps, then returns 200."""
+
+    def __init__(self, sleep_s=5.0):
+        self.sleep_s = sleep_s
+        self.call_count = 0
+
+    async def call(self, attempt_no, request_id):
+        self.call_count += 1
+        await asyncio.sleep(self.sleep_s)
+        return {"status": 200}
+
+
+def test_m1_slow_upstream_real_time_is_cut_off_at_deadline():
+    # Real time: the upstream needs 5 s but only 1000 ms remain, so
+    # execute() must stop at the deadline and return 504 instead of
+    # waiting for the late 200.
+    clock = FakeClock()
+    record = []
+    policy = RetryPolicy(total_timeout_ms=1000, clock=clock.now_ms,
+                         sleep=make_recording_sleep(clock, record),
+                         rng=random.Random(42))
+    upstream = _SlowUpstream(sleep_s=5.0)
+    result = asyncio.run(policy.execute(upstream.call, "req-fict-001"))
+    assert result["ok"] is False
+    assert result["status"] == 504
+    assert result["body"] == "UPSTREAM_TIMEOUT"
+    assert upstream.call_count == 1
+
+
+class _SlowSecondUpstream:
+    """First call returns 503 at once; the second call sleeps, then 200."""
+
+    def __init__(self, sleep_s=5.0):
+        self.sleep_s = sleep_s
+        self.call_count = 0
+
+    async def call(self, attempt_no, request_id):
+        self.call_count += 1
+        if attempt_no == 1:
+            return {"status": 503}
+        await asyncio.sleep(self.sleep_s)
+        return {"status": 200}
+
+
+def test_m1_slow_second_attempt_is_cut_off():
+    # The hard deadline applies to every attempt, not just the first:
+    # attempt 1 fails fast with 503, the backoff wait fits, but
+    # attempt 2 is slow (5 s real) against ~2180 ms remaining, so it
+    # must be cut off with 504 and the late 200 discarded.
+    clock = FakeClock()
+    record = []
+    policy = RetryPolicy(total_timeout_ms=2500, clock=clock.now_ms,
+                         sleep=make_recording_sleep(clock, record),
+                         rng=random.Random(42))
+    upstream = _SlowSecondUpstream(sleep_s=5.0)
+    result = asyncio.run(policy.execute(upstream.call, "req-fict-001"))
+    assert result["ok"] is False
+    assert result["status"] == 504
+    assert result["body"] == "UPSTREAM_TIMEOUT"
+    assert result["attempts"] == 2
+    assert upstream.call_count == 2
+    assert len(record) == 1
+
+
+def test_m2_wait_exceeding_remaining_budget_is_skipped():
+    # 429 Retry-After 3 s needs a 3000 ms wait, but only 2500 ms
+    # remain: the policy must NOT wait and must return 504 at once.
+    policy, upstream, clock, record = make_policy(
+        [{"status": 429, "retry_after": 3}, {"status": 200}],
+        total_timeout_ms=2500)
+    result = run(policy, upstream)
+    assert result["ok"] is False
+    assert result["status"] == 504
+    assert result["body"] == "UPSTREAM_TIMEOUT"
+    assert result["attempts"] == 1
+    assert upstream.call_count == 1
+    assert record == []
+    assert result["waited_ms"] == []
+
+
+def test_m2_wait_within_budget_still_waits_and_retries():
+    # Control: the same 3000 ms wait fits in a 10000 ms budget, so
+    # the policy waits and retries normally.
+    policy, upstream, clock, record = make_policy(
+        [{"status": 429, "retry_after": 3}, {"status": 200}],
+        total_timeout_ms=10000)
+    result = run(policy, upstream)
+    assert result["ok"] is True
+    assert result["status"] == 200
+    assert len(record) == 1
+    assert record[0] >= 3000.0
+    assert upstream.call_count == 2
+
+
+def test_m3_retry_after_exception_up_to_10s_above_4s_cap():
+    # Ordinary backoff caps at 4 s; Retry-After is the exception and
+    # may extend one wait up to 10 s (never above).
+    policy = RetryPolicy(rng=random.Random(0))
+    policy._rng = _TopRng()
+    assert policy._delay_ms(1) == pytest.approx(500.0)
+    assert policy._delay_ms(1, retry_after_s=3) == pytest.approx(3000.0)
+    assert policy._delay_ms(1, retry_after_s=10) == pytest.approx(10000.0)
+    assert policy._delay_ms(1, retry_after_s=15) == pytest.approx(10000.0)
+
+
+def test_m3_fallback_is_signal_only_no_fallback_call_made():
+    # Retry-After 15 s returns fallback=True: a signal that the caller
+    # should switch vendors. The sample itself makes no fallback call.
+    policy, upstream, clock, record = make_policy(
+        [{"status": 429, "retry_after": 15}, {"status": 200}])
+    result = run(policy, upstream)
+    assert result["ok"] is False
+    assert result["fallback"] is True
+    assert upstream.call_count == 1
+    assert record == []
+    assert "fallback_call" not in result
+    assert "signal only" in result["reason"]

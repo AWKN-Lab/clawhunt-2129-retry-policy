@@ -2,15 +2,16 @@
 
 ClawHunt #2129 样品仓（任务编码 【S5-GW-017】): 会员空间平台 · 上游超时与重试：可重试错误分类、指数退避与总时限。
 
-实现模型网关的 RetryPolicy：可重试错误分类、指数退避加全抖动、总时限贯穿所有尝试。参数从功能路由读取：max_retries 默认 2、基础间隔 500 毫秒、单次间隔上限 4 秒；总时限用路由的 timeout_ms，剩余时间不足 1 秒时不再重试，直接返回 504 UPSTREAM_TIMEOUT。
+实现模型网关的 RetryPolicy：可重试错误分类、指数退避加全抖动、总时限贯穿所有尝试。参数从功能路由读取：max_retries 默认 2、基础间隔 500 毫秒、普通退避单次间隔上限 4 秒（429 的 Retry-After 是例外，单次等待最长 10 秒）；总时限用路由的 timeout_ms，每次上游调用受剩余时限约束，超时后返回的 200 不判成功，退避前先判断等待时长是否超出剩余预算，超出时不等待、直接返回 504 UPSTREAM_TIMEOUT；剩余时间不足 1 秒时不再重试，直接返回 504 UPSTREAM_TIMEOUT。429 的 Retry-After 超过 10 秒时只返回 fallback=True（“应转备用厂商”的信号，备用厂商调用本身不在本单样品内、未实现）。
 
 ## 错误分类
 
 完整分类表见 data/error_classification.md。摘要：
 
-- 可重试：连接超时、非流式读超时、HTTP 429（遵守 Retry-After，最多等 10 秒，超过则直接转备用厂商）、500 / 502 / 503 / 504。
+- 可重试：连接超时、非流式读超时、HTTP 429（遵守 Retry-After，最多等 10 秒，超过只返回 fallback=True 转备用信号，备用厂商调用本身未实现）、500 / 502 / 503 / 504。
 - 不可重试：400、401、403、CONTENT_FILTERED、上下文超长。
 - 未列出的状态与错误种类一律不可重试。
+- 普通退避单次上限 4 秒；429 的 Retry-After 是例外，单次等待最长 10 秒。
 
 ## 文件
 
@@ -20,8 +21,8 @@ ClawHunt #2129 样品仓（任务编码 【S5-GW-017】): 会员空间平台 · 
 - src/mock_upstream.py：脚本化上游 mock（按脚本返回状态/错误，记录每次调用）
 - retry_config.yaml：默认参数（max_retries 2、基础 500 毫秒、上限 4 秒）
 - data/error_classification.md：错误分类表
-- scripts/mutation_check.py：变异自证（7 个变异均须被对应检查抓住）
-- tests/test_retry.py：测试套件（含 4 条平台验收标准）
+- scripts/mutation_check.py：变异自证（9 个变异均须被对应检查抓住）
+- tests/test_retry.py：测试套件（含 4 条平台验收标准与 M1–M3 返工测试）
 
 ## 运行与测试
 
@@ -36,8 +37,14 @@ bash setup.sh
 ```bash
 python3 -m pytest -q tests/                 # 测试套件
 python3 -m src.error_table                  # 打印错误分类表
-python3 scripts/mutation_check.py           # 变异自证（7 个变异均须被抓住）
+python3 scripts/mutation_check.py           # 变异自证（9 个变异均须被抓住）
 ```
+
+## 返工说明（第 25 批 GPT 裁决 M1–M3）
+
+- M1 硬时限：每次上游调用受剩余时限约束（asyncio.wait），调用耗尽总时限后返回的 200 不判成功，直接返回 504 UPSTREAM_TIMEOUT；见 test_m1_late_200_after_deadline_is_not_success、test_m1_slow_upstream_real_time_is_cut_off_at_deadline、test_m1_slow_second_attempt_is_cut_off。
+- M2 退避前预算检查：退避前判断等待时长是否超出剩余预算，超出时不等待、直接返回 504 UPSTREAM_TIMEOUT；见 test_m2_wait_exceeding_remaining_budget_is_skipped（反向测试）与 test_m2_wait_within_budget_still_waits_and_retries（对照）。
+- M3 备用厂商信号：fallback=True 只是“应转备用厂商”的信号，备用厂商调用本身不在本单样品内、未实现；普通退避单次上限 4 秒，429 的 Retry-After 例外最长 10 秒；见 test_m3_retry_after_exception_up_to_10s_above_4s_cap、test_m3_fallback_is_signal_only_no_fallback_call_made。
 
 ## 验收标准对照
 
@@ -49,6 +56,7 @@ python3 scripts/mutation_check.py           # 变异自证（7 个变异均须�
 ## 边界与接线点
 
 - 样品用脚本化 mock 上游与 FakeClock，未接真实功能路由与真实上游厂商；生产接线时把路由参数（max_retries、timeout_ms）与真实上游调用换进来，接口形状不变，接线点是 RetryPolicy 构造参数与 execute() 的 call 参数。
-- 429 的 Retry-After 超过 10 秒时样品返回 fallback=True，由调用方转备用厂商；备用厂商的调用本身不在本单样品内。
+- 429 的 Retry-After 超过 10 秒时样品只返回 fallback=True（“应转备用厂商”的信号）；备用厂商的调用本身不在本单样品内、未实现，由调用方按信号另行接线。
+- 普通退避单次上限 4 秒；429 的 Retry-After 是例外，单次等待最长 10 秒。
 - 退避等待用 asyncio.sleep，不阻塞事件循环；测试用可注入 sleep，不真实等待。
 - 全部数据均为虚构，不含真实个人信息、企业信息与客户名称。

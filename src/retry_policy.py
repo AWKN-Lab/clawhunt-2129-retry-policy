@@ -7,6 +7,24 @@ jitter, per-attempt interval cap 4 s. The total budget uses the route's
 timeout_ms across all attempts: when remaining time is under 1 s, no
 further retry is started and 504 UPSTREAM_TIMEOUT is returned.
 
+Hard deadline (M1): every upstream call is bounded by the remaining
+budget. _call_with_budget() waits for the call only up to the remaining
+time (real time via asyncio.wait) and then checks the injected clock:
+if the call consumed the whole budget, its outcome is discarded, so a
+200 that arrives after the deadline is NOT counted as success; the
+policy returns 504 UPSTREAM_TIMEOUT instead.
+
+Pre-wait budget check (M2): before waiting, the policy checks whether
+the planned wait exceeds the remaining budget. If it does, it does not
+wait at all and returns 504 UPSTREAM_TIMEOUT directly.
+
+Fallback signal (M3): when a 429 Retry-After exceeds 10 s, execute()
+returns fallback=True. That is ONLY a signal meaning "the caller should
+switch to the fallback vendor"; the fallback vendor call itself is NOT
+implemented in this sample and is out of scope for this order. Ordinary
+backoff is capped at 4 s per wait; a 429 Retry-After is the exception
+and may extend a single wait up to 10 s.
+
 Every attempt reuses the same request_id and writes a call log with an
 incrementing attempt_no. Waits use asyncio.sleep (injectable for tests)
 and never block the event loop. Time logic goes through an injectable
@@ -14,6 +32,7 @@ clock, so tests never really wait.
 """
 from __future__ import annotations
 
+import asyncio
 import random
 
 from src.error_table import RETRY_AFTER_MAX_SECONDS, classify
@@ -42,15 +61,58 @@ class RetryPolicy:
         """Wait before retry number retry_index (1-based).
 
         Exponential envelope: min(cap, base * 2 ** (retry_index - 1)),
-        full jitter: uniform(0, envelope). A 429 Retry-After raises the
-        wait to at least the advertised seconds.
+        full jitter: uniform(0, envelope). Ordinary backoff is capped
+        at max_delay_ms (4 s). A 429 Retry-After is the exception to
+        that cap: the wait rises to at least the advertised seconds,
+        up to RETRY_AFTER_MAX_SECONDS (10 s). Above 10 s execute()
+        returns fallback=True instead of waiting at all.
         """
         envelope = min(self.max_delay_ms,
                        self.base_delay_ms * (2 ** (retry_index - 1)))
         wait = self._rng.uniform(0, envelope)
         if retry_after_s is not None:
             wait = max(wait, float(retry_after_s) * 1000.0)
+            wait = min(wait, RETRY_AFTER_MAX_SECONDS * 1000.0)
         return wait
+
+    def _wait_fits_budget(self, wait_ms, remaining_ms):
+        """True when a planned wait fits inside the remaining budget."""
+        return float(wait_ms) <= float(remaining_ms)
+
+    async def _call_with_budget(self, call, attempt_no, request_id, deadline):
+        """Call the upstream bounded by the remaining budget.
+
+        Returns (outcome, timed_out). timed_out is True when the call
+        ran past the deadline: either the real wait (asyncio.wait)
+        fired, or the injected clock shows the call consumed the whole
+        budget (a slow upstream advances fake time past the deadline
+        and then returns 200 -- that 200 must not count as success).
+
+        The call adapter must return outcome dicts; a library timeout
+        raised by the call itself is converted to a retryable
+        {"error": "read_timeout"} outcome, not mistaken for the
+        deadline firing (asyncio.wait tells the two cases apart).
+        """
+        remaining_ms = deadline - self._now_ms()
+        if remaining_ms <= 0:
+            return None, True
+        task = asyncio.ensure_future(call(attempt_no, request_id))
+        done, _pending = await asyncio.wait(
+            {task}, timeout=remaining_ms / 1000.0)
+        if task not in done:
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+            return None, True
+        try:
+            outcome = task.result()
+        except (asyncio.TimeoutError, TimeoutError):
+            return {"error": "read_timeout"}, False
+        if self._now_ms() >= deadline:
+            return None, True
+        return outcome, False
 
     async def execute(self, call, request_id):
         """Run call(attempt_no, request_id) with retries.
@@ -59,16 +121,36 @@ class RetryPolicy:
         {"status": int} (optionally {"retry_after": seconds} for 429)
         or {"error": str}. Returns a result dict with keys:
         ok, status, body (on timeout), attempts, log, waited_ms,
-        fallback (True when Retry-After exceeded 10 s and the caller
-        should switch to the fallback vendor).
+        fallback (True means "the caller should switch to the fallback
+        vendor" -- a signal only; the fallback vendor call itself is
+        NOT implemented in this sample).
         """
         deadline = self._now_ms() + self.total_timeout_ms
         log = []
         waited = []
         attempts = 0
         while True:
+            remaining = deadline - self._now_ms()
+            if remaining <= 0:
+                return {"ok": False, "status": UPSTREAM_TIMEOUT_STATUS,
+                        "body": UPSTREAM_TIMEOUT_BODY,
+                        "attempts": attempts, "log": log,
+                        "waited_ms": waited, "fallback": False,
+                        "reason": "deadline already passed before attempt %d"
+                                  % (attempts + 1)}
             attempts += 1
-            outcome = await call(attempts, request_id)
+            outcome, timed_out = await self._call_with_budget(
+                call, attempts, request_id, deadline)
+            if timed_out:
+                entry = {"request_id": request_id, "attempt_no": attempts,
+                         "error": "upstream_timeout"}
+                log.append(entry)
+                return {"ok": False, "status": UPSTREAM_TIMEOUT_STATUS,
+                        "body": UPSTREAM_TIMEOUT_BODY,
+                        "attempts": attempts, "log": log,
+                        "waited_ms": waited, "fallback": False,
+                        "reason": "upstream call exceeded remaining %.0fms "
+                                  "budget, late outcome discarded" % remaining}
             entry = {"request_id": request_id, "attempt_no": attempts}
             entry.update(outcome)
             log.append(entry)
@@ -94,7 +176,10 @@ class RetryPolicy:
                 return {"ok": False, "status": status,
                         "attempts": attempts, "log": log,
                         "waited_ms": waited, "fallback": True,
-                        "reason": "Retry-After %.1fs exceeds 10s, switch to fallback vendor"
+                        "reason": "Retry-After %.1fs exceeds 10s, caller "
+                                  "should switch to fallback vendor "
+                                  "(signal only, fallback call not "
+                                  "implemented in this sample)"
                                   % float(retry_after)}
             remaining = deadline - self._now_ms()
             if remaining < MIN_REMAINING_MS:
@@ -104,6 +189,14 @@ class RetryPolicy:
                         "waited_ms": waited, "fallback": False,
                         "reason": "remaining %.0fms < 1000ms, stop retrying" % remaining}
             wait_ms = self._delay_ms(attempts, retry_after)
+            if not self._wait_fits_budget(wait_ms, remaining):
+                return {"ok": False, "status": UPSTREAM_TIMEOUT_STATUS,
+                        "body": UPSTREAM_TIMEOUT_BODY,
+                        "attempts": attempts, "log": log,
+                        "waited_ms": waited, "fallback": False,
+                        "reason": "wait %.0fms exceeds remaining %.0fms, "
+                                  "skip wait and stop retrying"
+                                  % (wait_ms, remaining)}
             waited.append(wait_ms)
             await self._sleep(wait_ms / 1000.0)
             remaining = deadline - self._now_ms()

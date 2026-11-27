@@ -2,8 +2,10 @@
 
 Single source of truth for which upstream failures may be retried.
 Retryable: connect timeout, non-streaming read timeout, HTTP 429
-(obey Retry-After, at most 10 s, beyond that switch to the fallback
-vendor), 500 / 502 / 503 / 504.
+(obey Retry-After, at most 10 s, beyond that only return fallback=True
+as a signal that the caller should switch to the fallback vendor --
+the fallback vendor call itself is NOT implemented in this sample),
+500 / 502 / 503 / 504.
 Non-retryable: 400, 401, 403, CONTENT_FILTERED, context too long.
 """
 from __future__ import annotations
@@ -55,7 +57,7 @@ def classification_table():
     for err in sorted(NON_RETRYABLE_ERRORS):
         rows.append(("error", err, False, "不可重试：内容或上下文问题"))
     for st in sorted(RETRYABLE_STATUSES):
-        note = "可重试：遵守 Retry-After，最多等 10 秒" if st == 429 else "可重试：服务端错误"
+        note = "可重试：遵守 Retry-After，最多等 10 秒，超过只返回转备用信号（备用调用未实现）" if st == 429 else "可重试：服务端错误"
         rows.append(("status", str(st), True, note))
     for st in sorted(NON_RETRYABLE_STATUSES):
         rows.append(("status", str(st), False, "不可重试：客户端错误"))

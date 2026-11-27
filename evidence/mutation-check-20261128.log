@@ -5,4 +5,6 @@ M4 attempt-no-stuck: CAUGHT
 M5 cap-ignored: CAUGHT
 M6 503-not-retryable: CAUGHT
 M7 request-id-regenerated: CAUGHT
-MUTATION CHECK: PASS (7/7 caught)
+M8 no-hard-deadline: CAUGHT
+M9 wait-exceeding-budget: CAUGHT
+MUTATION CHECK: PASS (9/9 caught)

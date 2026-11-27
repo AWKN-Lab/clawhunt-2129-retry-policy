@@ -12,8 +12,12 @@ M4: attempt_no stuck at 1 -> AC1 log (attempt_no 1, 2, 3) must fail.
 M5: per-attempt cap ignored -> delay may exceed 4000 ms, must fail.
 M6: 503 classified non-retryable -> AC1 (503, 503, 200 succeeds) must fail.
 M7: request_id regenerated per attempt -> same-id check must fail.
+M8: hard deadline removed (direct await, late 200 counts) -> M1 test
+    (200 after the deadline must be 504) must fail.
+M9: pre-wait budget check removed (wait even when it exceeds the
+    remaining budget) -> M2 test (no wait, 504 at once) must fail.
 Run: python3 scripts/mutation_check.py [python]
-Exit 0 only if all 7 mutations are caught.
+Exit 0 only if all 9 mutations are caught.
 """
 from __future__ import annotations
 
@@ -188,6 +192,38 @@ def m7_request_id_regenerated():
     return len(set(result["request_ids"])) != 1
 
 
+def m8_no_hard_deadline():
+    class Buggy(RetryPolicy):
+        async def _call_with_budget(self, call, attempt_no, request_id,
+                                    deadline):
+            # Direct await, no remaining-budget bound, no post-call
+            # deadline check: a 200 that arrives after the deadline
+            # is wrongly counted as success.
+            return await call(attempt_no, request_id), False
+
+    result, upstream, record = scenario(
+        Buggy(rng=random.Random(42)),
+        [{"status": 200}], total_timeout_ms=2500, latency_ms=3000)
+    # Correct policy returns 504 (late 200 discarded); buggy one
+    # returns ok True with status 200.
+    return not (result["status"] == 504 and result["ok"] is False)
+
+
+def m9_wait_exceeding_budget_still_waits():
+    class Buggy(RetryPolicy):
+        def _wait_fits_budget(self, wait_ms, remaining_ms):
+            return True
+
+    result, upstream, record = scenario(
+        Buggy(rng=random.Random(42)),
+        [{"status": 429, "retry_after": 3}, {"status": 200}],
+        total_timeout_ms=2500)
+    # Correct policy returns 504 without waiting (record empty);
+    # buggy one waits 3000 ms (recorded) before the after-wait check
+    # stops it.
+    return record != []
+
+
 def main():
     results = [
         check("M1 retry-400", m1_retry_400()),
@@ -197,6 +233,8 @@ def main():
         check("M5 cap-ignored", m5_cap_ignored()),
         check("M6 503-not-retryable", m6_503_not_retryable()),
         check("M7 request-id-regenerated", m7_request_id_regenerated()),
+        check("M8 no-hard-deadline", m8_no_hard_deadline()),
+        check("M9 wait-exceeding-budget", m9_wait_exceeding_budget_still_waits()),
     ]
     caught = sum(results)
     print("MUTATION CHECK: %s (%d/%d caught)"
