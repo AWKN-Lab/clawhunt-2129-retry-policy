@@ -1,0 +1,8 @@
+M1 retry-400: CAUGHT
+M2 ignore-retry-after: CAUGHT
+M3 no-budget-check: CAUGHT
+M4 attempt-no-stuck: CAUGHT
+M5 cap-ignored: CAUGHT
+M6 503-not-retryable: CAUGHT
+M7 request-id-regenerated: CAUGHT
+MUTATION CHECK: PASS (7/7 caught)
