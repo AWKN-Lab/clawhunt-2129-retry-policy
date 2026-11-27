@@ -16,8 +16,11 @@ M8: hard deadline removed (direct await, late 200 counts) -> M1 test
     (200 after the deadline must be 504) must fail.
 M9: pre-wait budget check removed (wait even when it exceeds the
     remaining budget) -> M2 test (no wait, 504 at once) must fail.
+M10: cancel awaited unbounded (task.cancel() then `await task`) ->
+    M10 test (non-cooperative upstream must return 504 promptly)
+    must fail: the buggy policy waits out the upstream's extra sleep.
 Run: python3 scripts/mutation_check.py [python]
-Exit 0 only if all 9 mutations are caught.
+Exit 0 only if all 10 mutations are caught.
 """
 from __future__ import annotations
 
@@ -199,7 +202,7 @@ def m8_no_hard_deadline():
             # Direct await, no remaining-budget bound, no post-call
             # deadline check: a 200 that arrives after the deadline
             # is wrongly counted as success.
-            return await call(attempt_no, request_id), False
+            return await call(attempt_no, request_id), False, False
 
     result, upstream, record = scenario(
         Buggy(rng=random.Random(42)),
@@ -224,6 +227,59 @@ def m9_wait_exceeding_budget_still_waits():
     return record != []
 
 
+def m10_cancel_awaited_unbounded():
+    """Old behaviour: task.cancel() then an unbounded `await task`.
+
+    Against a non-cooperative upstream (swallows CancelledError, sleeps
+    3 s more), the buggy policy only returns after ~4 s, so the M10
+    prompt-return assertion (elapsed < 2.5 s) must fail.
+    """
+    import time
+
+    class Buggy(RetryPolicy):
+        async def _call_with_budget(self, call, attempt_no, request_id,
+                                    deadline):
+            remaining_ms = deadline - self._now_ms()
+            if remaining_ms <= 0:
+                return None, True, False
+            task = asyncio.ensure_future(call(attempt_no, request_id))
+            done, _pending = await asyncio.wait(
+                {task}, timeout=remaining_ms / 1000.0)
+            if task not in done:
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+                return None, True, False
+            return task.result(), False, False
+
+    class NonCooperative:
+        def __init__(self):
+            self.call_count = 0
+
+        async def call(self, attempt_no, request_id):
+            self.call_count += 1
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                await asyncio.sleep(3.0)
+                return {"status": 200}
+            return {"status": 200}
+
+    clock = FakeClock()
+    record = []
+    policy = Buggy(total_timeout_ms=1000, clock=clock.now_ms,
+                   sleep=make_recording_sleep(clock, record),
+                   rng=random.Random(42))
+    upstream = NonCooperative()
+    start = time.monotonic()
+    result = asyncio.run(policy.execute(upstream.call, "req-fict-001"))
+    elapsed = time.monotonic() - start
+    # Correct policy returns 504 in < 2.5 s; buggy one takes ~4 s.
+    return not (result["status"] == 504 and elapsed < 2.5)
+
+
 def main():
     results = [
         check("M1 retry-400", m1_retry_400()),
@@ -235,6 +291,7 @@ def main():
         check("M7 request-id-regenerated", m7_request_id_regenerated()),
         check("M8 no-hard-deadline", m8_no_hard_deadline()),
         check("M9 wait-exceeding-budget", m9_wait_exceeding_budget_still_waits()),
+        check("M10 cancel-awaited-unbounded", m10_cancel_awaited_unbounded()),
     ]
     caught = sum(results)
     print("MUTATION CHECK: %s (%d/%d caught)"

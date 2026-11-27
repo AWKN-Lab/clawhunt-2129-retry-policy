@@ -7,4 +7,5 @@ M6 503-not-retryable: CAUGHT
 M7 request-id-regenerated: CAUGHT
 M8 no-hard-deadline: CAUGHT
 M9 wait-exceeding-budget: CAUGHT
-MUTATION CHECK: PASS (9/9 caught)
+M10 cancel-awaited-unbounded: CAUGHT
+MUTATION CHECK: PASS (10/10 caught)

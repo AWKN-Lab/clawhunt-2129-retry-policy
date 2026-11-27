@@ -14,6 +14,16 @@ if the call consumed the whole budget, its outcome is discarded, so a
 200 that arrives after the deadline is NOT counted as success; the
 policy returns 504 UPSTREAM_TIMEOUT instead.
 
+Hard deadline, uncooperative cancel (M10): cancelling is not a wait.
+After task.cancel(), _call_with_budget() only waits a short grace
+period (CANCEL_GRACE_SECONDS) for the task to actually stop. If the
+upstream swallows CancelledError or keeps sleeping, the gateway does
+NOT keep awaiting it: the task is parked in _pending_cleanup (held so
+it is not garbage-collected, with a done-callback that drops it when
+it finally finishes) and 504 UPSTREAM_TIMEOUT is returned at once.
+The result carries "cleanup_pending": True in that case, so the caller
+can see a background task is still being cleaned up.
+
 Pre-wait budget check (M2): before waiting, the policy checks whether
 the planned wait exceeds the remaining budget. If it does, it does not
 wait at all and returns 504 UPSTREAM_TIMEOUT directly.
@@ -41,6 +51,11 @@ from src.fake_time import real_clock_ms, real_sleep
 MIN_REMAINING_MS = 1000
 UPSTREAM_TIMEOUT_STATUS = 504
 UPSTREAM_TIMEOUT_BODY = "UPSTREAM_TIMEOUT"
+# M10: grace period after task.cancel() before giving up waiting for an
+# uncooperative upstream to stop. 0.5 s is enough for a cooperative
+# coroutine to unwind, and short enough that a stuck one cannot push
+# the gateway past its hard deadline.
+CANCEL_GRACE_SECONDS = 0.5
 
 
 class RetryPolicy:
@@ -53,6 +68,10 @@ class RetryPolicy:
         self._clock = clock if clock is not None else real_clock_ms
         self._sleep = sleep if sleep is not None else real_sleep
         self._rng = rng if rng is not None else random.Random()
+        # M10: tasks cancelled at the deadline that did not stop inside
+        # the grace period. Held here so they are not garbage-collected
+        # mid-flight; each drops itself from the set when it finishes.
+        self._pending_cleanup: set = set()
 
     def _now_ms(self):
         return float(self._clock())
@@ -82,11 +101,15 @@ class RetryPolicy:
     async def _call_with_budget(self, call, attempt_no, request_id, deadline):
         """Call the upstream bounded by the remaining budget.
 
-        Returns (outcome, timed_out). timed_out is True when the call
-        ran past the deadline: either the real wait (asyncio.wait)
-        fired, or the injected clock shows the call consumed the whole
-        budget (a slow upstream advances fake time past the deadline
-        and then returns 200 -- that 200 must not count as success).
+        Returns (outcome, timed_out, cleanup_pending). timed_out is True
+        when the call ran past the deadline: either the real wait
+        (asyncio.wait) fired, or the injected clock shows the call
+        consumed the whole budget (a slow upstream advances fake time
+        past the deadline and then returns 200 -- that 200 must not
+        count as success). cleanup_pending is True only when the task
+        was cancelled but did not stop inside the grace period (M10):
+        it is parked in _pending_cleanup and the 504 is returned at
+        once instead of awaiting the uncooperative task.
 
         The call adapter must return outcome dicts; a library timeout
         raised by the call itself is converted to a retryable
@@ -95,24 +118,36 @@ class RetryPolicy:
         """
         remaining_ms = deadline - self._now_ms()
         if remaining_ms <= 0:
-            return None, True
+            return None, True, False
         task = asyncio.ensure_future(call(attempt_no, request_id))
         done, _pending = await asyncio.wait(
             {task}, timeout=remaining_ms / 1000.0)
         if task not in done:
+            # M10: cancel, then wait only a short grace period. Never
+            # `await task` unbounded: an upstream that swallows
+            # CancelledError or keeps sleeping would hold the gateway
+            # past its hard deadline.
             task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
-            return None, True
+            done_after_cancel, _ = await asyncio.wait(
+                {task}, timeout=CANCEL_GRACE_SECONDS)
+            if task in done_after_cancel:
+                try:
+                    task.result()
+                except (asyncio.CancelledError, Exception):
+                    pass
+                return None, True, False
+            # Still running after the grace period: park it for
+            # controlled background cleanup and return 504 at once.
+            self._pending_cleanup.add(task)
+            task.add_done_callback(self._pending_cleanup.discard)
+            return None, True, True
         try:
             outcome = task.result()
         except (asyncio.TimeoutError, TimeoutError):
-            return {"error": "read_timeout"}, False
+            return {"error": "read_timeout"}, False, False
         if self._now_ms() >= deadline:
-            return None, True
-        return outcome, False
+            return None, True, False
+        return outcome, False, False
 
     async def execute(self, call, request_id):
         """Run call(attempt_no, request_id) with retries.
@@ -139,18 +174,23 @@ class RetryPolicy:
                         "reason": "deadline already passed before attempt %d"
                                   % (attempts + 1)}
             attempts += 1
-            outcome, timed_out = await self._call_with_budget(
+            outcome, timed_out, cleanup_pending = await self._call_with_budget(
                 call, attempts, request_id, deadline)
             if timed_out:
                 entry = {"request_id": request_id, "attempt_no": attempts,
                          "error": "upstream_timeout"}
                 log.append(entry)
+                reason = ("upstream call exceeded remaining %.0fms "
+                          "budget, late outcome discarded" % remaining)
+                if cleanup_pending:
+                    reason += ("; cancelled task still running, "
+                               "parked for background cleanup")
                 return {"ok": False, "status": UPSTREAM_TIMEOUT_STATUS,
                         "body": UPSTREAM_TIMEOUT_BODY,
                         "attempts": attempts, "log": log,
                         "waited_ms": waited, "fallback": False,
-                        "reason": "upstream call exceeded remaining %.0fms "
-                                  "budget, late outcome discarded" % remaining}
+                        "cleanup_pending": cleanup_pending,
+                        "reason": reason}
             entry = {"request_id": request_id, "attempt_no": attempts}
             entry.update(outcome)
             log.append(entry)

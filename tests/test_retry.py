@@ -7,6 +7,7 @@ sleep: no test really waits.
 """
 import asyncio
 import random
+import time
 
 import pytest
 
@@ -394,3 +395,60 @@ def test_m3_fallback_is_signal_only_no_fallback_call_made():
     assert record == []
     assert "fallback_call" not in result
     assert "signal only" in result["reason"]
+
+
+# ---- Rework for the 25th-batch second-round verdict (M10) ----
+
+class _NonCooperativeUpstream:
+    """Upstream that swallows CancelledError and keeps sleeping.
+
+    On cancel it sleeps another 3 s and then returns 200: the old code
+    (`task.cancel()` followed by an unbounded `await task`) would wait
+    the full 3 s, so the gateway would miss its hard deadline.
+    """
+
+    def __init__(self, sleep_s=5.0, after_cancel_s=3.0):
+        self.sleep_s = sleep_s
+        self.after_cancel_s = after_cancel_s
+        self.call_count = 0
+
+    async def call(self, attempt_no, request_id):
+        self.call_count += 1
+        try:
+            await asyncio.sleep(self.sleep_s)
+        except asyncio.CancelledError:
+            await asyncio.sleep(self.after_cancel_s)
+            return {"status": 200}
+        return {"status": 200}
+
+
+def test_m10_noncooperative_cancel_returns_promptly():
+    # Total budget 1000 ms; the upstream needs 5 s and, when cancelled,
+    # swallows the cancellation and sleeps 3 s more. execute() must
+    # still return 504 at about 1.5 s (1 s budget + 0.5 s cancel grace),
+    # flag cleanup_pending, and park the stuck task for background
+    # cleanup instead of awaiting it.
+    async def _run():
+        clock = FakeClock()
+        record = []
+        policy = RetryPolicy(total_timeout_ms=1000, clock=clock.now_ms,
+                             sleep=make_recording_sleep(clock, record),
+                             rng=random.Random(42))
+        upstream = _NonCooperativeUpstream(sleep_s=5.0, after_cancel_s=3.0)
+        start = time.monotonic()
+        result = await policy.execute(upstream.call, "req-fict-001")
+        elapsed = time.monotonic() - start
+        assert elapsed < 2.5, "gateway waited on the uncooperative task"
+        assert result["ok"] is False
+        assert result["status"] == 504
+        assert result["body"] == "UPSTREAM_TIMEOUT"
+        assert result["cleanup_pending"] is True
+        assert upstream.call_count == 1
+        assert len(policy._pending_cleanup) == 1
+        # The parked task finishes in its own time (3 s after the
+        # cancel); the done-callback then drops it from the set.
+        await asyncio.sleep(3.5)
+        assert len(policy._pending_cleanup) == 0
+        return result
+
+    asyncio.run(_run())
